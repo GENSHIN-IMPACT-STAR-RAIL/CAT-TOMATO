@@ -1,4 +1,4 @@
-# 猫子爱吃洋柿子 · GitHub Pages 静态构建 · © 2026 CatTomato
+# 猫子吃洋柿子 · GitHub Pages 静态构建 · © 2026 CatTomato
 # push 后自动构建静态站点；未启用 Pages 时不会让构建变红，启用后自动发布。
 name: GitHub Pages Build
 
