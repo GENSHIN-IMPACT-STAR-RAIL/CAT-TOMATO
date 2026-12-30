@@ -556,7 +556,8 @@
 
     async function renderSearchResults(key) {
       const data = await api("/search?key=" + encodeURIComponent(key));
-      const songs = data?.songs || [];
+      const bad = /(原唱[\s\u4e00-\u9fa5A-Za-z]|cover|翻唱|伴奏|KTV|铃声|纯音乐|钢琴版|dj|remix|女声版|男声版)/i;
+      const songs = (data?.songs || []).filter((s) => !bad.test(String(s.name || "")));
       $("searchCount").textContent = songs.length ? `共 ${songs.length} 首，点选解析` : "未找到歌曲";
       const box = $("searchResults");
       box.innerHTML = "";

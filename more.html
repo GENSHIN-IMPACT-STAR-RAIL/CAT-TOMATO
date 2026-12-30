@@ -68,23 +68,23 @@
   <div class="wrap">
     <div class="head">
       <h1>猫子爱吃洋柿子 · 更多平台</h1>
-      <p><a href="index.html">← 返回首页</a> · <a href="netease.html">网易云</a> · <a href="qq.html">QQ 音乐</a> · 酷狗 / 酷我 / 咪咕纯前端直连</p>
+      <p><a href="index.html">← 返回首页</a> · <a href="netease.html">网易云</a> · <a href="qq.html">QQ 音乐</a> · 酷狗 / 酷我纯前端直连</p>
     </div>
 
     <div class="tabs">
       <button class="tab active" data-p="kugou" style="--accent:#2bb35a">酷狗音乐</button>
       <button class="tab" data-p="kuwo" style="--accent:#e03b45">酷我音乐</button>
-      <button class="tab" data-p="migu" style="--accent:#f08a24">咪咕音乐</button>
     </div>
 
     <div class="panel" id="panel" style="--accent:#2bb35a">
       <div class="row">
-        <input id="kw" type="text" placeholder="输入歌名或歌手，也可直接粘贴文件 hash / rid / copyrightId" />
+        <input id="kw" type="text" placeholder="输入歌名或歌手，也可直接粘贴文件 hash / rid" />
         <select id="level">
           <option value="128k">128kbps</option>
           <option value="320k" selected>320kbps</option>
           <option value="flac">FLAC</option>
           <option value="hires">高解析</option>
+          <option value="master">母带</option>
         </select>
         <button id="searchBtn">搜索</button>
       </div>
@@ -120,10 +120,9 @@
     let platform = "kugou";
     const TIPS = {
       kugou: "酷狗关键词搜索稳定；播放直链由官方 H5 与公开节点依次尝试，实际规格以文件头为准。",
-      kuwo: "酷我关键词搜索已接入（官方 JSONP 通道）；也可直接粘贴数字 rid 或酷我歌曲链接（如 https://www.kuwo.cn/play_detail/235966）。",
-      migu: "咪咕按歌名检索公开节点，节点繁忙时自动重试；也可输入 copyrightId 直接解析。"
+      kuwo: "酷我关键词搜索已接入（官方 JSONP 通道）；也可直接粘贴数字 rid 或酷我歌曲链接（如 https://www.kuwo.cn/play_detail/235966）。"
     };
-    const ACCENTS = { kugou: "#2bb35a", kuwo: "#e03b45", migu: "#f08a24" };
+    const ACCENTS = { kugou: "#2bb35a", kuwo: "#e03b45" };
 
     function setStatus(msg) { $("status").textContent = msg || ""; }
     // 候选直链列表：按文件大小由大到小，下载前已测码率，点哪行下哪行
@@ -189,7 +188,6 @@
       try {
         let rows;
         if (platform === "kuwo") rows = await MusicHub.extra.kuwo.listAll(id, $("level").value, { name: kw });
-        else if (platform === "migu") rows = await MusicHub.extra.migu.listAll(id, "", $("level").value, { name: kw });
         else rows = await MusicHub.extra.kugou.listAll(input, $("level").value, { songName: kw });
         showCandidates("ID " + id, rows);
         setStatus(rows.length ? "解析完成，共 " + rows.length + " 条直链" : "所有通道均未返回可用直链");
@@ -205,7 +203,9 @@
       if (await resolveDirect(kw)) return;
       setStatus("正在搜索「" + kw + "」…");
       try {
-        const songs = await MusicHub.extra[platform].search(kw, 15);
+        const bad = /(原唱[\s\u4e00-\u9fa5A-Za-z]|cover|翻唱|伴奏|KTV|铃声|纯音乐|钢琴版|dj|remix|女声版|男声版)/i;
+        const songs = (await MusicHub.extra[platform].search(kw, 15))
+          .filter((s) => !bad.test(String(s.name || "")));
         if (!songs.length) return setStatus("没有搜到结果，可试试更短的关键词");
         setStatus("共 " + songs.length + " 条结果");
         songs.forEach((s) => {
@@ -214,19 +214,33 @@
           el.innerHTML = '<div class="meta"><div class="name"></div><div class="sub"></div></div><button type="button">解析</button>';
           el.querySelector(".name").textContent = s.name || "未知歌曲";
           const flags = [];
-          if (s.lossless) flags.push("有 FLAC");
-          if (s.maxBitrate >= 2000) flags.push("最高 2000kbps");
+          if (platform === "kugou") {
+            const kb = s.bestBitrate || 0;
+            if (kb >= 2600) flags.push("母带 " + kb + "kbps");
+            else if (kb >= 1400) flags.push("高解析 " + kb + "kbps");
+            else if (kb >= 700) flags.push("无损 " + kb + "kbps");
+            else if (kb >= 256) flags.push("320kbps");
+            if (s.bestSize) flags.push(MusicHub.formatSize(s.bestSize));
+          } else {
+            if (s.lossless) flags.push("有 FLAC");
+            if (s.maxBitrate >= 2000) flags.push("含母带档");
+          }
           if (s.duration) flags.push(Math.round(s.duration / 60 * 10) / 10 + "分钟");
-          el.querySelector(".sub").textContent = [s.artist, s.album, ...flags, s.size ? MusicHub.formatSize(s.size) : ""].filter(Boolean).join(" · ");
+          el.querySelector(".sub").textContent = [s.artist, s.album, ...flags].filter(Boolean).join(" · ");
           el.querySelector("button").onclick = async () => {
             setStatus("正在解析「" + s.name + "」…（全部通道并发探测，约需十几秒）");
             try {
+              const title = s.name + (s.artist ? " - " + s.artist : "");
+              const draw = (list, label) => {
+                showCandidates(title, list);
+                setStatus(label + "，共 " + list.length + " 条直链" +
+                  (label === "解析中" ? "（继续聚合其余接口…）" : ""));
+              };
               let rows;
-              if (platform === "kugou") rows = await MusicHub.extra.kugou.listAll(s.sqHash || s.hqHash || s.hash || s.id, $("level").value, s);
-              else if (platform === "kuwo") rows = await MusicHub.extra.kuwo.listAll(s.id, $("level").value, s);
-              else rows = await MusicHub.extra.migu.listAll(s.id, s.name, $("level").value, s);
-              showCandidates(s.name + (s.artist ? " - " + s.artist : ""), rows);
-              setStatus(rows.length ? "解析完成，共 " + rows.length + " 条直链" : "所有通道均未返回可用直链");
+              if (platform === "kugou") rows = await MusicHub.extra.kugou.listAll(
+                s.bestHash || s.sqHash || s.hqHash || s.hash || s.id, $("level").value, s, (base) => draw(base, "解析中"));
+              else rows = await MusicHub.extra.kuwo.listAll(s.id, $("level").value, s, (base) => draw(base, "解析中"));
+              draw(rows, "解析完成");
             } catch (e) { setStatus("解析失败：" + (e.message || "接口暂不可用")); }
           };
           $("list").appendChild(el);

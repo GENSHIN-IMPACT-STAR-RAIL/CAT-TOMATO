@@ -23,13 +23,13 @@
   let audioSlots = 0;
   const audioQueue = [];
   function pumpAudio() {
-    while (audioSlots < 20 && audioQueue.length) {
+    while (audioSlots < 8 && audioQueue.length) {
       const job = audioQueue.shift();
       audioSlots++;
       job().finally(() => { audioSlots--; pumpAudio(); });
     }
   }
-  function probeAudioDuration(url, ms = 2500) {
+  function probeAudioDuration(url, ms = 1500) {
     return new Promise((resolve) => {
       const AudioCtor = root.Audio || (root.document && root.document.createElement && (() => {
         try { return root.document.createElement("audio"); } catch { return null; }
@@ -148,8 +148,21 @@
         .catch(() => [])
     );
     const all = Promise.all(jobs).then((arr) => arr.flat());
-    const timer = new Promise((r) => setTimeout(() => r([]), 8000));
+    const timer = new Promise((r) => setTimeout(() => r([]), 6000));
     return Promise.race([all, timer]);
+  }
+
+  async function mapLimit(items, limit, fn) {
+    const out = new Array(items.length);
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (idx < items.length) {
+        const i = idx++;
+        out[i] = await fn(items[i]);
+      }
+    });
+    await Promise.all(workers);
+    return out;
   }
 
   // 某平台全部后端 × 全部档位，一条不删
@@ -174,7 +187,7 @@
       source: "全接口 · " + item.name + " (" + item.quality + ")",
       _quality: item.quality
     })));
-    const rows = await Promise.all(byUrl.map(async (item) => {
+    const rows = await mapLimit(byUrl, 10, async (item) => {
       const ins = await inspect(item.url, item._quality, item.dur, item.size);
       delete item._quality;
       return Object.assign(item, {
@@ -183,14 +196,17 @@
         kbps: ins.kbps || item.kbps || 0,
         dur: ins.dur || item.dur || 0
       });
-    }));
+    });
     return rows;
   }
 
   // 合并现有通道结果 + 全接口聚合结果，按 URL 去重，按大小由大到小
   async function merge(platform, info, existingRows) {
     const base = Array.isArray(existingRows) ? existingRows.filter((r) => r && r.url) : [];
-    const extra = await jxRows(platform, info);
+    const extra = await Promise.race([
+      jxRows(platform, info).catch(() => []),
+      new Promise((r) => setTimeout(() => r([]), 12000))
+    ]);
     const out = dedupeByUrl(base.concat(extra));
     return H.qualitySort ? H.qualitySort(out) : out.sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0));
   }

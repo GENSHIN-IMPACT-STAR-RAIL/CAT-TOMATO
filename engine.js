@@ -509,9 +509,9 @@
     ];
     const settled = await Promise.allSettled(tasks.map(async (t) => {
       let lastErr;
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 1; attempt++) {
         try {
-          const r = await fetchWithTimeout(t.url, t.post ? { method: "POST" } : {}, 8000);
+          const r = await fetchWithTimeout(t.url, t.post ? { method: "POST" } : {}, 4500);
           if (!r.ok) throw new Error("HTTP " + r.status);
           if (t.stream) {
             const ct = r.headers.get("content-type") || "";
@@ -540,6 +540,19 @@
         .then((r) => { clearTimeout(timer); resolve(r); })
         .catch((e) => { clearTimeout(timer); reject(e); });
     });
+  }
+
+  async function mapLimit(items, limit, fn) {
+    const out = new Array(items.length);
+    let idx = 0;
+    const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+      while (idx < items.length) {
+        const i = idx++;
+        out[i] = await fn(items[i]);
+      }
+    });
+    await Promise.all(workers);
+    return out;
   }
 
   const MAGIC = "3go8&$8*3*3h0k(2)2";
@@ -839,20 +852,17 @@
       return { status: 200, data: sorted };
     },
 
-    async song(input, level = "lossless") {
+    async song(input, level = "lossless", onCandidates = null) {
       const id = ncmExtractId(input);
       if (!/^\d+$/.test(String(id))) throw new Error("请输入有效的网易云歌曲 ID");
 
-      let detail = null;
-      try { detail = await ncmFetchAny("/song/detail", { ids: id }); } catch {}
+      const cap = (p) => Promise.race([p.catch(() => null), new Promise((r) => setTimeout(() => r(null), 8000))]);
+      const [detail, lj] = await Promise.all([
+        cap(ncmFetchAny("/song/detail", { ids: id })),
+        cap(ncmFetchAny("/lyric", { id }))
+      ]);
       const info = detail?.songs?.[0] || {};
-
-      let lyric = "", tlyric = "";
-      try {
-        const lj = await ncmFetchAny("/lyric", { id });
-        lyric = lj.lrc?.lyric || "";
-        tlyric = lj.tlyric?.lyric || "";
-      } catch {}
+      let lyric = lj?.lrc?.lyric || "", tlyric = lj?.tlyric?.lyric || "";
 
       // 聚合免费高解析节点 + 官方多档节点，全部经音频头验真后按真实大小择优
       const candidates = await freeHqRows(id, level);
@@ -862,7 +872,7 @@
       const officialTasks = [];
       for (const lv of levels) {
         officialTasks.push(...NCM_BACKENDS.map((b) =>
-          ncmFetch("/song/url/v1", { id, level: lv }, true, 8000, b).catch(() => null)
+          ncmFetch("/song/url/v1", { id, level: lv }, true, 5000, b).catch(() => null)
         ));
       }
       const officialRows = await Promise.all(officialTasks);
@@ -878,12 +888,20 @@
         return true;
       });
       // 零丢弃：所有候选一律保留，跨域读不到大小也列出（size=0，按大小降序排末尾）
-      const verified = await Promise.all(unique.map(async (row) => {
+      const verified = await mapLimit(unique, 16, async (row) => {
         let ins = null;
-        try { ins = await inspectAudio(row.url, Number(row.br) || 0); } catch {}
+        try {
+          ins = await Promise.race([
+            inspectAudio(row.url, Number(row.br) || 0),
+            new Promise((r) => setTimeout(() => r(null), 3000))
+          ]);
+        } catch {}
         if (!ins || !ins.size) {
           const fb = window.AllSources && window.AllSources.inspect
-            ? await window.AllSources.inspect(row.url, row.level || "", Number(info.t) ? Number(info.t) / 1000 : 0, 0)
+            ? await Promise.race([
+                window.AllSources.inspect(row.url, row.level || "", Number(info.t) ? Number(info.t) / 1000 : 0, 0),
+                new Promise((r) => setTimeout(() => r({ spec: "[跨域不可读大小] 点击直下" }), 2000))
+              ])
             : { spec: "[跨域不可读大小] 点击直下" };
           return Object.assign({}, row, { size: 0, _spec: fb.spec });
         }
@@ -897,11 +915,12 @@
           level,
           _spec: tieredSpec(ins.spec, ins.size, ins.dur)
         });
-      }));
+      });
       let urlInfo = null;
       for (const row of verified) {
         if (row && row.size > 0 && betterUrl(row, urlInfo)) urlInfo = row;
       }
+      const outerUrl = "https://music.163.com/song/media/outer/url?id=" + encodeURIComponent(id) + ".mp3";
       // 全部候选直链，按文件大小由大到小排序，供页面列表展示
       let candidateRows = qualitySort(
         verified.filter(Boolean).map((row) => ({
@@ -912,15 +931,26 @@
           source: row.source || "官方接口"
         }))
       );
+      if (!candidateRows.some((r) => r.url === outerUrl)) {
+        candidateRows.push({ url: outerUrl, size: 0, spec: "[官方外链] 点击直下", br: 0, source: "网易云官方外链" });
+      }
+      if (typeof onCandidates === "function") {
+        try { onCandidates(candidateRows, "解析中"); } catch {}
+      }
       try {
         if (window.AllSources) {
-          candidateRows = await window.AllSources.merge("netease", {
-            id, name: info.name || "", singer: (info.ar || []).map((a) => a.name).join("/")
-          }, candidateRows);
+          candidateRows = await Promise.race([
+            window.AllSources.merge("netease", {
+              id, name: info.name || "", singer: (info.ar || []).map((a) => a.name).join("/")
+            }, candidateRows),
+            new Promise((r) => setTimeout(() => r(candidateRows), 12000))
+          ]);
         }
       } catch {}
+      if (typeof onCandidates === "function") {
+        try { onCandidates(candidateRows, "解析完成"); } catch {}
+      }
 
-      const outerUrl = "https://music.163.com/song/media/outer/url?id=" + encodeURIComponent(id) + ".mp3";
       const url = forceHttps(urlInfo?.url || outerUrl);
       const inspected = await inspectAudio(url, Number(urlInfo?.br) || 0);
       let sizeBytes = inspected.size || Number(urlInfo?.size) || 0;

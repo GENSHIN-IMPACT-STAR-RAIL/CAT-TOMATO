@@ -174,7 +174,7 @@
   let activeReq = 0;
   const reqQueue = [];
   function pumpReq() {
-    while (activeReq < 64 && reqQueue.length) {
+    while (activeReq < 24 && reqQueue.length) {
       const job = reqQueue.shift();
       activeReq++;
       job().finally(() => { activeReq--; pumpReq(); });
@@ -206,7 +206,7 @@
     Object.entries(opt.headers || {}).forEach(([k, v]) => { if (!FORBIDDEN.test(k) && v != null) headers[k] = String(v); });
     const run = () => new Promise((resolve) => {
       const ctrl = new AbortController();
-      const ms = Math.min(Number(opt.timeout) || 3800, 3800);
+      const ms = Math.min(Number(opt.timeout) || 2600, 2600);
       const timer = setTimeout(() => ctrl.abort(), ms);
       const isGet = (opt.method || "GET").toUpperCase() === "GET";
       const init = { method: opt.method || "GET", headers, signal: ctrl.signal };
@@ -223,7 +223,7 @@
         .catch(async (e) => {
           clearTimeout(timer);
           if (isGet) {
-            const via = await fetchViaProxy(url, 5200);
+            const via = await fetchViaProxy(url, 3200);
             if (via) { cb(null, via); resolve(); return; }
           }
           cb(e && e.message ? e : new Error("request failed"));
@@ -1988,8 +1988,12 @@ async function collectAllUrls(source, musicInfo) {
       ));
     }
   }
-  const results = await Promise.all(jobs);
-  return results.filter(Boolean);
+  const out = [];
+  await Promise.race([
+    Promise.all(jobs.map((p) => p.then((x) => { if (x) out.push(x); }))),
+    new Promise((r) => setTimeout(r, 15000))
+  ]);
+  return out;
 }
 
 globalThis.JXSources = {

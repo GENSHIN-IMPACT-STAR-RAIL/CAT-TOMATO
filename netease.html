@@ -121,7 +121,7 @@
                         </div>
                         <div class="mb-3">
                             <label for="search_limit" class="form-label">返回数量</label>
-                            <input type="number" id="search_limit" class="form-control" value="10" min="1" max="50">
+                            <input type="number" id="search_limit" class="form-control" value="30" min="1" max="100">
                         </div>
                         <div class="text-center">
                             <button type="button" id="search-btn" class="btn btn-success w-50">搜索</button>
@@ -457,8 +457,12 @@
                 }
                 MusicHub.netease.search(keywords, limit).then(function(data) {
                     $('#search-list').empty();
-                    if (data.status === 200 && data.data.length) {
-                        data.data.forEach(function(song) {
+                    const bad = /(原唱[\s\u4e00-\u9fa5A-Za-z]|cover|翻唱|伴奏|KTV|铃声|纯音乐|钢琴版|dj|remix|女声版|男声版)/i;
+                    const songs = (data && data.status === 200 && data.data)
+                        ? data.data.filter(function(s) { return !bad.test(String(s.name || '')); })
+                        : [];
+                    if (songs.length) {
+                        songs.forEach(function(song) {
                             const item = `<li class="list-group-item d-flex justify-content-between align-items-center">
                                 <div>
                                     <img src="${song.picUrl}" alt="cover" style="width:40px;height:40px;object-fit:cover;border-radius:4px;margin-right:10px;">
@@ -488,6 +492,31 @@
                 $('#parse-btn').click();
             });
 
+            // 候选直链增量渲染：先出已到结果，再补聚合结果
+            function renderCandidates(name, list) {
+                const tbody = $('#candidate-body').empty();
+                const rows = MusicHub.qualitySort(list || []);
+                rows.forEach(function(row, i) {
+                    const tr = $('<tr></tr>');
+                    const ext = /FLAC/i.test(row.spec) ? '.flac' : (/M4A|AAC/i.test(row.spec) ? '.m4a' : '.mp3');
+                    tr.append('<td>' + (i + 1) + '</td>');
+                    tr.append($('<td></td>').text(row.spec || '规格未知'));
+                    tr.append($('<td></td>').text(row.size ? MusicHub.formatSize(row.size) : '-'));
+                    tr.append($('<td></td>').text(row.source || '官方接口'));
+                    const td = $('<td></td>');
+                    const dl = $('<a class="btn btn-sm btn-success me-1" download>下载</a>').attr('href', row.url)
+                        .attr('download', name + ' [' + (row.spec || 'audio').replace(/[\\/:*?"<>|]/g, '_') + ']' + ext);
+                    const play = $('<a class="btn btn-sm btn-outline-primary" target="_blank">打开</a>').attr('href', row.url);
+                    td.append(dl, play);
+                    tr.append(td);
+                    tbody.append(tr);
+                });
+                $('#candidate-count').text(rows.length
+                    ? '共 ' + rows.length + ' 条直链（全部接口汇总 · 按文件大小由大到小 · 跨域不可读大小显示「-」仍可直下）'
+                    : '本次未收集到其他可用直链，仅上方主链接可用');
+                $('#song-info').removeClass('d-none');
+            }
+
             // 单曲解析
             $('#parse-btn').on('click', function() {
                 const songIds = $('#song_ids').val();
@@ -496,7 +525,11 @@
                     alert('请输入歌曲ID或URL');
                     return;
                 }
-                MusicHub.netease.song(songIds, level).then(function(data) {
+                let lastName = 'song';
+                MusicHub.netease.song(songIds, level, function(rows, label) {
+                    lastName = label || lastName;
+                    renderCandidates(lastName, rows);
+                }).then(function(data) {
                     if (data.status === 200) {
                         $('#song_name').text(data.data.name);
                         $('#artist_names').text(data.data.ar_name);
@@ -510,29 +543,7 @@
                         }
                         $('#lyric').html(processedLyrics.replace(/\n/g, '<br>'));
                         $('#song_url').attr('href', data.data.url).text('点击下载');
-                        // 全部候选直链，按品质从高到低
-                        const tbody = $('#candidate-body').empty();
-                        const rows = MusicHub.qualitySort(data.data.candidates || []);
-                        rows.forEach(function(row, i) {
-                            const tr = $('<tr></tr>');
-                            const name = data.data.name || 'song';
-                            const ext = /FLAC/i.test(row.spec) ? '.flac' : (/M4A|AAC/i.test(row.spec) ? '.m4a' : '.mp3');
-                            tr.append('<td>' + (i + 1) + '</td>');
-                            tr.append($('<td></td>').text(row.spec || '规格未知'));
-                            tr.append($('<td></td>').text(row.size ? MusicHub.formatSize(row.size) : '-'));
-                            tr.append($('<td></td>').text(row.source || '官方接口'));
-                            const td = $('<td></td>');
-                            const dl = $('<a class="btn btn-sm btn-success me-1" download>下载</a>').attr('href', row.url)
-                                .attr('download', name + ' [' + (row.spec || 'audio').replace(/[\\/:*?"<>|]/g, '_') + ']' + ext);
-                            const play = $('<a class="btn btn-sm btn-outline-primary" target="_blank">打开</a>').attr('href', row.url);
-                            td.append(dl, play);
-                            tr.append(td);
-                            tbody.append(tr);
-                        });
-                        $('#candidate-count').text(rows.length
-                            ? '共 ' + rows.length + ' 条直链（全部接口汇总 · 按文件大小由大到小 · 跨域不可读大小显示「-」仍可直下）'
-                            : '本次未收集到其他可用直链，仅上方主链接可用');
-                        $('#song-info').removeClass('d-none');
+                        renderCandidates(data.data.name || lastName, data.data.candidates || []);
                         $('#show-big-pic').data('pic', data.data.pic);
                         new APlayer({
                             container: document.getElementById('aplayer'),

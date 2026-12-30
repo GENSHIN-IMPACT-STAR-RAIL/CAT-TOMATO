@@ -140,7 +140,7 @@
       const info = await specOf(url, 0, fn.__quality || "");
       if (!info.source && fn.__src) info.source = fn.__src;
       return info;
-    })(), 10000)));
+    })(), 7000)));
     const byUrl = root.AllSources && root.AllSources.dedupeByUrl
       ? root.AllSources.dedupeByUrl(rows)
       : (() => {
@@ -189,27 +189,49 @@
       });
       const j = await jsonp("https://songsearch.kugou.com/song_search_v2?" + q.toString());
       const list = j?.data?.lists || [];
-      const mapped = list.map((x) => ({
-        platform: "kugou",
-        id: String(x.FileHash || x.ID || ""),
-        hash: x.FileHash || "",
-        hqHash: x.HQFileHash || "",
-        sqHash: x.SQFileHash || "",
-        name: x.SongName || x.Filename || "",
-        artist: x.AuthorName || x.SingerName || "",
-        album: x.AlbumName || "",
-        duration: x.Duration || 0,
-        size: x.FileSize || 0,
-        bitrate: x.Bitrate || 0,
-        img: x.Img || ""
-      }));
+      const mapped = list.map((x) => {
+        const num = (v) => Number(v) || 0;
+        const tiers = [
+          { hash: x.SuperFileHash || "", size: num(x.SuperFileSize), kbps: num(x.SuperBitrate) },
+          { hash: x.ResFileHash || "", size: num(x.ResFileSize), kbps: num(x.ResBitrate) },
+          { hash: x.SQFileHash || "", size: num(x.SQFileSize), kbps: num(x.SQBitrate) },
+          { hash: x.HQFileHash || "", size: num(x.HQFileSize), kbps: num(x.HQBitrate) },
+          { hash: x.FileHash || "", size: num(x.FileSize), kbps: num(x.Bitrate) }
+        ].filter((t) => t.hash);
+        const best = tiers.slice().sort((a, b) => b.size - a.size || b.kbps - a.kbps)[0] ||
+          { hash: "", size: 0, kbps: 0 };
+        return {
+          platform: "kugou",
+          id: String(x.FileHash || x.ID || ""),
+          hash: x.FileHash || "",
+          hqHash: x.HQFileHash || "",
+          sqHash: x.SQFileHash || "",
+          resHash: x.ResFileHash || "",
+          superHash: x.SuperFileHash || "",
+          tiers,
+          bestHash: best.hash,
+          bestSize: best.size,
+          bestBitrate: best.kbps,
+          name: x.SongName || x.Filename || "",
+          artist: x.AuthorName || x.SingerName || "",
+          album: x.AlbumName || "",
+          duration: x.Duration || 0,
+          size: best.size,
+          bitrate: best.kbps,
+          maxBitrate: Math.max(0, ...tiers.map((t) => t.kbps)),
+          img: x.Img || ""
+        };
+      });
       const artist = await (H.guessArtist ? H.guessArtist(keyword).catch(() => "") : Promise.resolve(""));
       return fameSort(mapped, artist);
     },
 
     // 全部通道候选直链（按品质排序）
-    async listAll(hash, level = "320k", songInfo = null) {
+    async listAll(hash, level = "320k", songInfo = null, onBase = null) {
       const sq = String(hash || "").toUpperCase();
+      const info = songInfo || {};
+      const high = String(info.resHash || info.superHash || "").toUpperCase();
+      const top = String(info.superHash || info.resHash || "").toUpperCase();
       const cands = [
         // 官方 H5 播放接口（JSONP）
         () => jsonp("https://wwwapi.kugou.com/yy/index.php?" + new URLSearchParams({
@@ -262,7 +284,45 @@
         () => fetchJson("https://kw-api.cenguigui.cn?id=" + encodeURIComponent(sq) + "&type=song&format=json&level=lossless")
           .then((j) => { const u = j?.url || j?.data?.url || ""; if (!u || u === "None") throw new Error("无直链"); return forceHttps(u); }),
         () => fetchJson("https://music.haitangw.cc/musicapi/kg.php?type=mp3&id=" + encodeURIComponent(sq) + "&level=lossless")
-          .then((j) => { const u = j?.url || j?.data?.url || ""; if (!u || u === "None") throw new Error("无直链"); return forceHttps(u); })
+          .then((j) => { const u = j?.url || j?.data?.url || ""; if (!u || u === "None") throw new Error("无直链"); return forceHttps(u); }),
+        // 搜索接口给出的最高档 hash（SuperFileHash / ResFileHash）：单独再跑一轮高解析/母带
+        ...(top && top !== sq ? ["master", "flac", "hires"].map((q) => {
+          const fn = async () => {
+            for (let i = 0; i < 2; i++) {
+              try {
+                const j = await fetchJson("https://yy.zddyr.top/lx/api/?source=kg&songmid=" +
+                  encodeURIComponent(top) + "&quality=" + q, {}, 7000);
+                if (j?.code === 200 && j.url) return forceHttps(j.url);
+              } catch {}
+            }
+            throw new Error("母带档 " + q + " 无直链");
+          };
+          fn.__src = "酷狗最高档 Super/Res · 星海 zddyr " + q;
+          return fn;
+        }) : []),
+        ...(high && high !== sq ? [
+          (() => {
+            const fn = () => fetchJson("https://musicapi.haitangw.net/music/kg.php?id=" +
+              encodeURIComponent(high) + "&level=hires")
+              .then((j) => { const u = j?.data?.url || j?.url || ""; if (!u) throw new Error("无直链"); return forceHttps(u); });
+            fn.__src = "酷狗高解析档 Res · 海棠 hires";
+            return fn;
+          })(),
+          (() => {
+            const fn = () => fetchJson("https://yy.kxwa.top/lx/api/?source=kg&quality=hires&songmid=" +
+              encodeURIComponent(high) + "&mainHash=" + encodeURIComponent(high), { headers: xhHeaders() })
+              .then((j) => { if (j?.code !== 200 || !j?.url) throw new Error(j?.msg || "无直链"); return forceHttps(j.url); });
+            fn.__src = "酷狗高解析档 Res · 星海 kxwa hires";
+            return fn;
+          })(),
+          (() => {
+            const fn = () => fetchJson("https://kw-api.cenguigui.cn?id=" + encodeURIComponent(high) +
+              "&type=song&format=json&level=lossless")
+              .then((j) => { const u = j?.url || j?.data?.url || ""; if (!u || u === "None") throw new Error("无直链"); return forceHttps(u); });
+            fn.__src = "酷狗高解析档 Res · 层叠聚合";
+            return fn;
+          })()
+        ] : [])
       ];
       const SRC = [
         "酷狗官方 H5", "GDStudio 节点", "星海 zddyr 节点", "lerd 聚合节点",
@@ -271,6 +331,7 @@
       ];
       cands.forEach((fn, i) => { if (!fn.__src) fn.__src = SRC[i] || "公开通道"; });
       const base = await collectAll(cands);
+      if (typeof onBase === "function") { try { onBase(base); } catch {} }
       if (root.AllSources) {
         return root.AllSources.merge("kugou", Object.assign({ hash: sq, songmid: sq }, songInfo || {}), base);
       }
@@ -366,7 +427,7 @@
     },
 
     // 全部通道候选直链（按品质排序）：官方各档位 × 三个来源 + 公开代理
-    async listAll(rid, level = "320k", songInfo = null) {
+    async listAll(rid, level = "320k", songInfo = null, onBase = null) {
       const id = String(rid).replace(/^MUSIC_/, "");
       const brs = ["20900kmflac", "4000kflac", "2000kflac", "320kmp3", "2000kmp3", "128kmp3"];
       const sources = [
@@ -379,7 +440,7 @@
         for (const src of sources) {
           const task = () => fetchJson("https://nmobi.kuwo.cn/mobi.s?" + new URLSearchParams({
             f: "web", user: "0", source: src, type: "convert_url_with_sign", rid: id, br
-          }).toString(), {}, 10000).then((j) => {
+          }).toString(), {}, 6000).then((j) => {
             // 校验：返回 rid 必须与请求一致，且不是试听片段（type=1）
             if (j?.data?.type === 1) throw new Error("试听片段");
             if (j?.data?.rid !== undefined && String(j.data.rid) !== String(id)) throw new Error("曲目不匹配");
@@ -408,6 +469,7 @@
       tasks.push(() => fetchJson("https://mcp.nianxinxz.com/share/ceshi/kw.php?id=" + encodeURIComponent(id) + "&level=hq") .then((j) => { const u = j?.url || j?.data?.url || ""; if (!u) throw new Error("无直链"); return forceHttps(u); }));
       tasks[tasks.length - 1].__src = "念心公开节点";
       const base = await collectAll(tasks);
+      if (typeof onBase === "function") { try { onBase(base); } catch {} }
       if (root.AllSources) {
         return root.AllSources.merge("kuwo", Object.assign({ id, songmid: id }, songInfo || {}), base);
       }
