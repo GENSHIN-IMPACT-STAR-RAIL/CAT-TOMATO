@@ -527,6 +527,13 @@
       return await MusicHub.qqApi(path);
     }
 
+    async function apiTimeout(path, ms) {
+      return await Promise.race([
+        api(path),
+        new Promise((_, rej) => setTimeout(() => rej(new Error("timeout")), ms))
+      ]);
+    }
+
     async function checkStatus() {
       try {
         const d = await api("/health");
@@ -649,15 +656,16 @@
       $("qualitySection").classList.remove("hidden");
       const tbody = $("qualityGrid");
       tbody.innerHTML = "";
-      const collected = [];   // 全部去重后的候选直链
-      const seen = new Set();
+      const byUrl = new Map();   // 全部去重后的候选直链，先入列表、后补探测
+      const total = QUALITIES.length + 2;
       let done = 0;
-      $("qProgress").textContent = `0 / ${QUALITIES.length} 档探测中`;
+      const tick = () => { $("qProgress").textContent = `${done} / ${total} 通道已返回 · ${byUrl.size} 条`; };
+      tick();
       $("qTip").textContent = "探测中…全部接口直链一律列出，按文件大小由大到小；跨域不可读大小的显示「-」仍可直下。";
 
-      const redraw = () => {
+      const doRedraw = () => {
         // 按真实文件大小由大到小排列，大小相同再比实测码率
-        const sorted = MusicHub.qualitySort(collected);
+        const sorted = MusicHub.qualitySort(Array.from(byUrl.values()));
         tbody.innerHTML = "";
         sorted.forEach((row, i) => {
           const tr = document.createElement("tr");
@@ -687,46 +695,89 @@
           : "暂未收集到可用直链";
       };
 
-      const collect = async (info, label) => {
-        if (!info?.url) return;
-        const url = info.url;
-        let ins = null;
-        try { ins = await MusicHub.inspectAudio(url, 0); } catch {}
-        if (!ins || !ins.size) {
-          ins = window.AllSources && window.AllSources.inspect
-            ? await window.AllSources.inspect(url, label, 0, Number(info.size) || 0)
-            : { size: Number(info.size) || 0, spec: "[跨域不可读大小] 点击直下" };
+      let raf = 0;
+      const redraw = () => {
+        if (raf) return;
+        raf = requestAnimationFrame(() => { raf = 0; doRedraw(); });
+      };
+
+      // 同一直链合并来源与规格，绝不删行
+      const upsert = (url, opt = {}) => {
+        if (!url) return null;
+        const u = String(url).replace(/^http:\/\//i, "https://");
+        const row = byUrl.get(u) || { url: u, size: 0, spec: "", source: "", kbps: 0 };
+        if (opt.source && !String(row.source).includes(opt.source)) {
+          row.source = row.source ? row.source + " + " + opt.source : opt.source;
         }
-        if (seen.has(url)) {
-          // 同一直链：保留信息更全的一条
-          const old = collected.find((x) => x.url === url);
-          if (old) {
-            if (!old.size && ins.size) old.size = ins.size;
-            if (!old.spec && ins.spec) old.spec = ins.spec;
-          }
-          return;
+        if (Number(opt.size) > Number(row.size)) row.size = Number(opt.size);
+        if (opt.spec && (!row.spec || /^\[跨域/.test(row.spec))) row.spec = opt.spec;
+        if (Number(opt.kbps) > Number(row.kbps)) row.kbps = Number(opt.kbps);
+        byUrl.set(u, row);
+        return row;
+      };
+
+      // 大小探测异步补，最多 8 条并发，超时保留行并显示 "-"
+      const probeQueue = [];
+      let probeSlots = 0;
+      const pumpProbe = () => {
+        while (probeSlots < 8 && probeQueue.length) {
+          const row = probeQueue.shift();
+          probeSlots++;
+          const p = (window.AllSources && window.AllSources.inspect)
+            ? window.AllSources.inspect(row.url, "", 0, 0)
+            : Promise.resolve(null);
+          Promise.race([p, new Promise((r) => setTimeout(() => r(null), 7000))])
+            .then((ins) => {
+              if (ins && ins.size > Number(row.size)) {
+                row.size = ins.size;
+                if (ins.spec) row.spec = ins.spec;
+                if (ins.kbps) row.kbps = ins.kbps;
+                redraw();
+              }
+            })
+            .catch(() => {})
+            .finally(() => { probeSlots--; pumpProbe(); });
         }
-        seen.add(url);
-        collected.push({ url, size: ins.size || 0, spec: ins.spec || "", source: info.source || `官方 ${label}` });
+      };
+      const collect = (info, label) => {
+        if (!info) return;
+        const url = info.url || (typeof info === "string" ? info : "");
+        if (!url) return;
+        const row = upsert(url, {
+          size: Number(info.size) || 0,
+          spec: info.spec || "",
+          kbps: Number(info.kbps) || 0,
+          source: info.source || `官方 ${label}`
+        });
+        redraw();
+        if (row && !row.size) { probeQueue.push(row); pumpProbe(); }
       };
 
       for (const q of QUALITIES) {
-        api(`/song/urls?mids=${encodeURIComponent(mid)}&type=${q.code}`)
-          .then(async (map) => {
-            const info = map?.[mid];
-            await collect(info, q.label);
-          })
+        apiTimeout(`/song/urls?mids=${encodeURIComponent(mid)}&type=${q.code}`, 8000)
+          .then((map) => collect(map?.[mid], q.label))
           .catch(() => {})
-          .finally(() => { done++; $("qProgress").textContent = `${done} / ${QUALITIES.length} 档已探测`; redraw(); });
+          .finally(() => { done++; tick(); });
       }
-      // 全接口聚合：把全部候选直链一次并入列表，按大小由大到小展示
-      api(`/song/all-urls?mid=${encodeURIComponent(mid)}`)
-        .then(async (map) => {
+      // 官方聚合档
+      apiTimeout(`/song/all-urls?mid=${encodeURIComponent(mid)}`, 12000)
+        .then((map) => {
           const rows = map?.[mid] || [];
-          await Promise.all(rows.map((r) => collect(r, r.source || "聚合通道")));
+          rows.forEach((r) => collect(r, r.source || "聚合通道"));
           redraw();
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { done++; tick(); });
+      // 全接口 62 后端 + 社区音源：所有返回直链一律并入，按大小降序
+      if (window.AllSources && window.AllSources.merge) {
+        Promise.race([
+          window.AllSources.merge("qq", { songmid: mid, id: mid }, []),
+          new Promise((r) => setTimeout(() => r([]), 25000))
+        ]).then((rows) => {
+          (rows || []).forEach((r) => collect(r, r.source || "全接口"));
+          redraw();
+        }).catch(() => {});
+      }
     }
 
     async function fetchLyric(mid) {
@@ -798,6 +849,8 @@
     });
 
     checkStatus();
+    const initMid = new URLSearchParams(location.search).get("mid");
+    if (initMid) { $("urlInput").value = initMid; parseSong(); }
   </script>
 <div class="hub-footer">© 2026 CatTomato · 仅供个人测试使用，请在 24 小时内删除 · 音乐作品版权归原权利人及平台所有，请支持正版</div>
 </body>
