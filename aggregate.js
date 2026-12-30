@@ -79,8 +79,11 @@
     try {
       const r = await Promise.race([
         H.inspectAudio(u, 0, durHint || 0),
-        new Promise((res) => setTimeout(() => res(null), 3500))
+        new Promise((res) => setTimeout(() => res(null), 9000))
       ]);
+      if (r && r.ok === false) {
+        return { url: u, size: 0, spec: r.spec || "[未验真·非音频响应]", dur: 0, kbps: 0, verified: false };
+      }
       if (r && r.size > 0) {
         return {
           url: u, size: r.size, spec: r.spec || "", dur: r.dur || 0,
@@ -148,7 +151,7 @@
         .catch(() => [])
     );
     const all = Promise.all(jobs).then((arr) => arr.flat());
-    const timer = new Promise((r) => setTimeout(() => r([]), 6000));
+    const timer = new Promise((r) => setTimeout(() => r([]), 10000));
     return Promise.race([all, timer]);
   }
 
@@ -205,7 +208,7 @@
     const base = Array.isArray(existingRows) ? existingRows.filter((r) => r && r.url) : [];
     const extra = await Promise.race([
       jxRows(platform, info).catch(() => []),
-      new Promise((r) => setTimeout(() => r([]), 12000))
+      new Promise((r) => setTimeout(() => r([]), 18000))
     ]);
     const out = dedupeByUrl(base.concat(extra));
     return H.qualitySort ? H.qualitySort(out) : out.sort((a, b) => (Number(b.size) || 0) - (Number(a.size) || 0));

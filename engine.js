@@ -356,18 +356,24 @@
             };
           })
       ];
-      let lastErr;
-      for (const t of tasks) {
-        try { return await t; } catch (e) { lastErr = e; }
-      }
-      throw lastErr || new Error("所有搜索节点均不可用");
+      // 并行竞速：谁先返回有效歌曲列表就用谁；单个节点失败必须 reject，绝不能吞成成功值
+      const cap = (p) => Promise.race([
+        p,
+        new Promise((_, rej) => setTimeout(() => rej(new Error("节点超时")), Math.max(timeout, 15000)))
+      ]);
+      const first = await Promise.any(tasks.map(cap)).catch(() => null);
+      if (first) return first;
+      throw new Error("所有网易云搜索节点暂不可用，请稍后重试");
     }
-    let lastErr;
-    for (const b of NCM_BACKENDS) {
-      try { return await ncmFetch(path, params, withCookie, timeout, b); }
-      catch (e) { lastErr = e; }
-    }
-    throw lastErr || new Error("所有网易云节点均不可用");
+    const cap2 = (p) => Promise.race([
+      p,
+      new Promise((_, rej) => setTimeout(() => rej(new Error("节点超时")), Math.max(timeout, 10000)))
+    ]);
+    const first = await Promise.any(NCM_BACKENDS.map((b) =>
+      cap2(ncmFetch(path, params, withCookie, Math.max(timeout, 10000), b))
+    )).catch(() => null);
+    if (first) return first;
+    throw new Error("所有网易云节点暂不可用，请稍后重试");
   }
 
   function isTrialRow(row) {
@@ -757,22 +763,31 @@
     return 0;
   }
 
-  /** 下载前探测：Range 取文件头 + Content-Range 总字节数，算出真实码率与档位，不下载整首 */
+  /** 下载前探测：Range 取文件头 + Content-Range 总字节数，算出真实码率与档位，不下载整首
+   * 注意：Range 请求里 Content-Length 只是本次返回片段长度（例如 4096 字节），绝不是文件总大小。
+   * 同时必须验真文件头魔数，避免把错误页/占位响应当成音频。 */
   async function inspectAudio(url, brHint = 0, durHint = 0) {
     let size = 0, spec = "", dur = 0, kbps = 0;
-    if (!url) return { size, spec, dur, kbps };
+    if (!url) return { size, spec, dur, kbps, ok: false };
     try {
-      const r = await fetchWithTimeout(url, { headers: { "Range": "bytes=0-4095" } }, 5500);
+      const r = await fetchWithTimeout(url, { headers: { "Range": "bytes=0-4095" } }, 8500);
       const cr = r.headers.get("Content-Range") || "";
       const m = cr.match(/\/(\d+)\s*$/);
-      if (m) size = Number(m[1]);
-      else size = Number(r.headers.get("Content-Length") || 0);
-      if (size > 0 && size < 1024) return { size: 0, spec: "", dur: 0, kbps: 0 };
+      // 只有 206 且明确给出 Content-Range 时才认总大小；否则 size 保持 0，绝不拿 Content-Length 冒充
+      if (r.status === 206 && m) size = Number(m[1]);
       const buf = new Uint8Array(await r.arrayBuffer());
-      const fi = flacInfo(buf);
+      // 文件头魔数验真：FLAC / ID3 / MP3 帧同步 / MP4 ftyp
+      const head = String.fromCharCode.apply(null, Array.from(buf.subarray(0, Math.min(16, buf.length))));
+      const isFlac = /^fLaC/.test(head);
+      const isMp3 = /^ID3/.test(head) || (buf.length > 2 && buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0);
+      const isMp4 = buf.length > 8 && head.slice(4, 8) === "ftyp";
+      if (!isFlac && !isMp3 && !isMp4) {
+        return { size: 0, spec: "[非音频响应·未验真]", dur: 0, kbps: 0, ok: false };
+      }
+      const fi = isFlac ? flacInfo(buf) : null;
       if (fi) { spec = fi.spec; dur = fi.dur; }
       if (!spec) {
-        const mi = mp3Info(buf);
+        const mi = isMp3 ? mp3Info(buf) : null;
         if (mi) {
           spec = mi.label;
           dur = mi.dur || (size && mi.br ? size * 8 / (mi.br * 1000) : 0);
@@ -780,7 +795,7 @@
           else kbps = mi.br;
         }
       }
-      if (!spec && /m4a|mp4/i.test(url.split("?")[0])) {
+      if (!spec && isMp4) {
         let ab = buf;
         let boxDur = aacDurFromBoxes(ab);
         // moov 在头部或尾部：两处都尝试，拿到精确时长再算码率
@@ -820,14 +835,22 @@
           : br > 0 ? Math.round(br / 1000) + "kbps " + fmt : fmt;
         if (br > 0) kbps = br;
       }
+      // 无 Content-Range 时尝试尾部 64KB 读 moov，补齐 AAC 时长
+      if (isMp4 && !boxDur && !size) {
+        try {
+          const r5 = await fetchWithTimeout(url, { headers: { "Range": "bytes=-65536" } }, 7000);
+          const b5 = new Uint8Array(await r5.arrayBuffer());
+          if (aacDurFromBoxes(b5)) dur = aacDurFromBoxes(b5);
+        } catch {}
+      }
       if (!dur && Number(durHint) > 0) dur = Number(durHint);
       if (!kbps && dur > 0 && size > 0) kbps = size * 8 / dur / 1000;
       const ri = rateInfo(size, dur, kbps);
       if (ri.kbps) spec = tieredSpec(spec, size, dur, ri.kbps);
       else if (!/^\[/.test(spec)) spec = "[码率未核验] " + spec;
-      return { size, spec, dur, kbps: ri.kbps, tier: ri.tier };
+      return { size, spec, dur, kbps: ri.kbps, tier: ri.tier, ok: size > 0 };
     } catch {}
-    return { size, spec, dur, kbps, tier: "未知" };
+    return { size, spec, dur, kbps, tier: "未知", ok: false };
   }
 
   /* ==================== 网易云对外接口 ==================== */
@@ -840,16 +863,9 @@
       } catch (e) {
         j = await ncmFetchAny("/search", { s: keyword, type: 1, limit: Math.min(Number(limit) || 30, 100) });
       }
+      // 完全保留平台官方搜索顺序，不做任何过滤或重排
       const songs = (j.result?.songs || []).map(ncmSongRow);
-      // 搜索结果排序：歌名精确匹配优先，(原唱 xx) / 翻唱 / 伴奏 / DJ 等降权
-      const bad = /(原唱|cover|翻唱|伴奏|KTV|dj|remix|铃声|纯音乐|钢琴版)/i;
-      const kw = String(keyword || "").trim().toLowerCase();
-      const sorted = songs.map((s, i) => ({ s, i })).sort((a, b) => {
-        const sc = (o) => (bad.test(String(o.s.name || "")) ? o.i + 100 : o.i)
-          - (kw && String(o.s.name || "").trim().toLowerCase() === kw ? 50 : 0);
-        return sc(a) - sc(b);
-      }).map((o) => o.s);
-      return { status: 200, data: sorted };
+      return { status: 200, data: songs };
     },
 
     async song(input, level = "lossless", onCandidates = null) {
@@ -872,7 +888,7 @@
       const officialTasks = [];
       for (const lv of levels) {
         officialTasks.push(...NCM_BACKENDS.map((b) =>
-          ncmFetch("/song/url/v1", { id, level: lv }, true, 5000, b).catch(() => null)
+          ncmFetch("/song/url/v1", { id, level: lv }, true, 9000, b).catch(() => null)
         ));
       }
       const officialRows = await Promise.all(officialTasks);
@@ -1117,7 +1133,7 @@
 
   // QQ 服务器固定用 b(...) 作为 JSONP 回调名，跨域多请求必须串行排队，避免互相覆盖
   let qqQueue = Promise.resolve();
-  function qqJsonp(payload, signed, timeout = 4000, endpoint = "", rawParams = null) {
+  function qqJsonp(payload, signed, timeout = 8000, endpoint = "", rawParams = null) {
     const run = () => new Promise((resolve, reject) => {
       const cbName = "b";
       const prev = window[cbName];
@@ -1365,33 +1381,31 @@
     if (p === "/search") {
       const key = (q.get("key") || "").trim();
       if (!key) return { songs: [] };
-      const params = {
-        jsonpCallback: "b", key, format: "jsonp", inCharset: "utf-8",
-        outCharset: "utf-8", notice: 0, platform: "h5", needNewCode: 1
-      };
-      const j = await qqJsonp(null, false, 12000,
-        "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg", params);
-      let list = j?.data?.song?.itemlist || [];
-      // 原唱校正：smartbox 对英文/模糊词易命中翻唱，用 joox 原唱歌手名补搜一次
-      if (list.length) {
-        const artist = await guessArtist(key).catch(() => "");
-        const topSinger = t2s(String(list[0]?.singer || ""));
-        if (artist && topSinger && !artist.split("/").some((a) => topSinger.includes(t2s(a)))) {
-          try {
-            const j2 = await qqJsonp(null, false, 12000,
-              "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg",
-              Object.assign({}, params, { key: key + " " + artist.split("/")[0] }));
-            const list2 = j2?.data?.song?.itemlist || [];
-            if (list2.length) list = list2.concat(list);
-          } catch {}
-        }
-      }
-      return {
-        songs: list.map((x) => ({
+      let list = [];
+      // 与 QQ 音乐客户端一致的完整搜索结果，保留原始顺序，不做任何过滤或重排
+      try {
+        const d = await qqRq("music.search.SearchCgiService", "DoSearchForQQMusicDesktop", {
+          search_type: 0, query: key, page_index: 0, page_size: 30
+        });
+        const raw = d?.body?.song_list || d?.song_list || [];
+        list = raw.map((x) => ({
+          id: x.songid || "", mid: x.songmid || "", name: x.title || x.name || "",
+          singer: String(x.singer || "").split("/").map((n) => ({ name: n.trim() }))
+        })).filter((x) => x.mid);
+      } catch {}
+      if (!list.length) {
+        const params = {
+          jsonpCallback: "b", key, format: "jsonp", inCharset: "utf-8",
+          outCharset: "utf-8", notice: 0, platform: "h5", needNewCode: 1
+        };
+        const j = await qqJsonp(null, false, 12000,
+          "https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg", params);
+        list = (j?.data?.song?.itemlist || []).map((x) => ({
           id: x.id || "", mid: x.mid || "", name: x.name || "",
           singer: String(x.singer || "").split("/").map((n) => ({ name: n.trim() }))
-        }))
-      };
+        }));
+      }
+      return { songs: list };
     }
 
     if (p === "/search/hotkey" || p === "/hotkey") {

@@ -29,7 +29,7 @@
     try { return await Promise.any(jobs); } catch { throw new Error("CORS 代理均未返回 JSON"); }
   }
 
-  function fetchJson(url, options = {}, timeout = 8000) {
+  function fetchJson(url, options = {}, timeout = 9000) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeout);
     const isGet = !options.method || options.method.toUpperCase() === "GET";
@@ -40,6 +40,19 @@
         if (isGet) return fetchViaProxy(url, Math.min(timeout, 5500));
         throw e;
       });
+  }
+
+  // 纯文本直链接口（酷我 antiserver 返回 URL 字符串而非 JSON）
+  async function fetchText(url, timeout = 8000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeout);
+    try {
+      const r = await fetch(url, { signal: ctrl.signal });
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const t = (await r.text()).trim();
+      if (!/^https?:\/\//i.test(t)) throw new Error("非直链响应");
+      return forceHttps(t);
+    } finally { clearTimeout(timer); }
   }
 
   // JSONP 串行队列 + 动态回调名，避免不同请求互相覆盖
@@ -83,6 +96,7 @@
     const u = forceHttps(url);
     let r = null;
     try { r = await H.inspectAudio(u, 0, durHint); } catch {}
+    if (r && r.ok === false) return { url: u, size: 0, spec: r.spec || "[未验真·非音频响应]", dur: 0, kbps: 0 };
     if (r && r.size > 0) return { url: u, size: r.size, spec: r.spec, dur: r.dur, kbps: r.kbps };
     // 跨域读不到文件头：绝不删行，用聚合层估算或标记后原样保留
     if (root.AllSources && root.AllSources.inspect) {
@@ -140,7 +154,7 @@
       const info = await specOf(url, 0, fn.__quality || "");
       if (!info.source && fn.__src) info.source = fn.__src;
       return info;
-    })(), 7000)));
+    })(), 11000)));
     const byUrl = root.AllSources && root.AllSources.dedupeByUrl
       ? root.AllSources.dedupeByUrl(rows)
       : (() => {
@@ -223,7 +237,7 @@
         };
       });
       const artist = await (H.guessArtist ? H.guessArtist(keyword).catch(() => "") : Promise.resolve(""));
-      return fameSort(mapped, artist);
+      return mapped;
     },
 
     // 全部通道候选直链（按品质排序）
@@ -423,7 +437,7 @@
         };
       }).filter((x) => x.id);
       const artist = await (H.guessArtist ? H.guessArtist(keyword).catch(() => "") : Promise.resolve(""));
-      return fameSort(filtered, artist);
+      return filtered;
     },
 
     // 全部通道候选直链（按品质排序）：官方各档位 × 三个来源 + 公开代理
@@ -441,10 +455,12 @@
           const task = () => fetchJson("https://nmobi.kuwo.cn/mobi.s?" + new URLSearchParams({
             f: "web", user: "0", source: src, type: "convert_url_with_sign", rid: id, br
           }).toString(), {}, 6000).then((j) => {
-            // 校验：返回 rid 必须与请求一致，且不是试听片段（type=1）
+            // 校验：type=1 才是试听；type=0 但降级成 ogg / 100kbps 也属于无效降级，不能当高码率
             if (j?.data?.type === 1) throw new Error("试听片段");
             if (j?.data?.rid !== undefined && String(j.data.rid) !== String(id)) throw new Error("曲目不匹配");
             const fmt = String(j?.data?.format || "").toLowerCase();
+            const bitrate = Number(j?.data?.bitrate) || 0;
+            if (fmt === "ogg" || bitrate <= 100) throw new Error("档位降级");
             const isMasterBr = br === "20900kmflac";
             if (/flac/.test(br) && fmt && fmt !== "flac" && !(isMasterBr && fmt === "mflac")) throw new Error("档位降级");
             const u = j?.data?.url || j?.data?.surl || "";
@@ -460,6 +476,12 @@
           task.__src = "酷我官方 " + br;
           tasks.push(task);
         }
+      }
+      // 官方 antiserver 纯文本直链：mobis 档位降级时仍有真 MP3 可用
+      for (const fmt of ["mp3", "320kmp3", "128kmp3"]) {
+        const t = () => fetchText("https://antiserver.kuwo.cn/anti.s?type=convert_url&format=" + fmt + "&rid=MUSIC_" + encodeURIComponent(id) + "&response=url");
+        t.__src = "酷我官方 antiserver " + fmt;
+        tasks.push(t);
       }
       // 公开代理兜底
       tasks.push(() => fetchJson("https://yy.kxwa.top/lx/api/?source=kw&quality=flac&songmid=" + encodeURIComponent(id), { headers: xhHeaders() }) .then((j) => { const u = j?.url || j?.data?.url || ""; if (!u) throw new Error("无直链"); return forceHttps(u); }));

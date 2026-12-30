@@ -174,7 +174,7 @@
   let activeReq = 0;
   const reqQueue = [];
   function pumpReq() {
-    while (activeReq < 24 && reqQueue.length) {
+    while (activeReq < 48 && reqQueue.length) {
       const job = reqQueue.shift();
       activeReq++;
       job().finally(() => { activeReq--; pumpReq(); });
@@ -206,7 +206,7 @@
     Object.entries(opt.headers || {}).forEach(([k, v]) => { if (!FORBIDDEN.test(k) && v != null) headers[k] = String(v); });
     const run = () => new Promise((resolve) => {
       const ctrl = new AbortController();
-      const ms = Math.min(Number(opt.timeout) || 2600, 2600);
+      const ms = Math.min(Number(opt.timeout) || 5500, 5500);
       const timer = setTimeout(() => ctrl.abort(), ms);
       const isGet = (opt.method || "GET").toUpperCase() === "GET";
       const init = { method: opt.method || "GET", headers, signal: ctrl.signal };
@@ -223,7 +223,7 @@
         .catch(async (e) => {
           clearTimeout(timer);
           if (isGet) {
-            const via = await fetchViaProxy(url, 3200);
+            const via = await fetchViaProxy(url, 4500);
             if (via) { cb(null, via); resolve(); return; }
           }
           cb(e && e.message ? e : new Error("request failed"));
@@ -1293,7 +1293,64 @@ const KW_BACKENDS = [
       if (d && d.code === 200 && d.data && d.data.surl) return d.data.surl
       throw new Error('酷我车机版: 无数据')
     },
-  }
+  },
+
+  // ===== 2026-12-30 扩充：把网上公开可用的酷我真实接口全部并入（不筛不择优） =====
+  ...['mp3', '320kmp3', '128kmp3'].map((fmt) => ({
+    name: '酷我官方antiserver-' + fmt,
+    fetch: async (songmid) => {
+      const res = await httpFetch('https://antiserver.kuwo.cn/anti.s?type=convert_url&format=' + fmt + '&rid=MUSIC_' + encodeURIComponent(songmid) + '&response=url', {
+        method: 'GET', timeout: 6000
+      })
+      const d = res && res.body
+      if (typeof d === 'string' && /^https?:\/\//i.test(d.trim())) return d.trim()
+      throw new Error('antiserver 无直链')
+    }
+  })),
+  ...['master', 'atmos_plus', 'atmos', 'flac', '320k'].map((level) => ({
+    name: '酷我专线-' + level,
+    fetch: async (songmid) => {
+      return 'http://175.27.166.236:8928/kwstream?id=' + encodeURIComponent(songmid) + '&level=' + level + '&stream=1'
+    }
+  })),
+  ...[
+    { name: '酷我手机版6.6.6.6-320kmp3', source: 'kwplayerhd_ar_6.6.6.6_tianbao_T1A_qirui.apk', br: '320kmp3', host: 'https://nmobi.kuwo.cn/mobi.s' },
+    { name: '酷我手机版6.6.6.6-2000kflac', source: 'kwplayerhd_ar_6.6.6.6_tianbao_T1A_qirui.apk', br: '2000kflac', host: 'https://nmobi.kuwo.cn/mobi.s' },
+    { name: '酷我手机版4.3.0.8-320kmp3', source: 'kwplayerhd_ar_4.3.0.8_tianbao_T1A_qirui.apk', br: '320kmp3', host: 'https://nmobi.kuwo.cn/mobi.s' },
+    { name: '酷我车机版6.0.0.9-128kmp3', source: 'kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk', br: '128kmp3', host: 'https://mobi.kuwo.cn/mobi.s' },
+    { name: '酷我车机版6.0.0.9-2000kflac', source: 'kwplayercar_ar_6.0.0.9_B_jiakong_vh.apk', br: '2000kflac', host: 'https://mobi.kuwo.cn/mobi.s' },
+    { name: '酷我手机版4.3.0.8-20900kmflac', source: 'kwplayerhd_ar_4.3.0.8_tianbao_T1A_qirui.apk', br: '20900kmflac', host: 'https://nmobi.kuwo.cn/mobi.s' }
+  ].map((c) => ({
+    name: c.name,
+    fetch: async (songmid) => {
+      const url = c.host + '?f=web&user=0&source=' + c.source + '&type=convert_url_with_sign&rid=' + encodeURIComponent(songmid) + '&br=' + c.br
+      const res = await httpFetch(url, { method: 'GET', timeout: 6000, headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36' } })
+      const d = res && res.body
+      if (d && d.code === 200 && d.data && (d.data.url || d.data.surl)) {
+        if (d.data.type === 1 || d.data.format === 'ogg' || Number(d.data.bitrate) <= 100) throw new Error('试听或降级')
+        return d.data.url || d.data.surl
+      }
+      throw new Error('mobi.s 无数据')
+    }
+  })),
+  ...[
+    { name: '星海酷我', host: 'https://yy.zddyr.top/lx/api/' },
+    { name: '星海酷我备用', host: 'https://yy.kxwa.top/lx/api/' }
+  ].map((c) => ({
+    name: c.name,
+    fetch: async (songmid, quality) => {
+      const q = ['flac', 'flac24bit', 'hires', 'master'].includes(quality) ? 'flac' : quality
+      const res = await httpFetch(c.host + '?source=kw&songmid=' + encodeURIComponent(songmid) + '&quality=' + encodeURIComponent(q), {
+        method: 'GET', timeout: 6000, headers: { 'X-Token': btoa(unescape(encodeURIComponent(JSON.stringify({
+          device_id: 'lx-multi-' + songmid, ip: '0.0.0.0', timestamp: Math.floor(Date.now() / 1000), random: Math.random().toString(36).slice(2, 12)
+        })))), 'X-Client': 'MultiLineSource/v1.0.11' }
+      })
+      const d = res && res.body
+      const u = d && (d.url || (d.data && d.data.url))
+      if (typeof u === 'string' && /^https?:\/\//i.test(u)) return u
+      throw new Error(c.name + ' 无直链')
+    }
+  })),
 ]
 
 // ==================== 酷狗音乐(kg) 后端接口列表（按优先级排列） ====================

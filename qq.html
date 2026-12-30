@@ -556,8 +556,7 @@
 
     async function renderSearchResults(key) {
       const data = await api("/search?key=" + encodeURIComponent(key));
-      const bad = /(原唱[\s\u4e00-\u9fa5A-Za-z]|cover|翻唱|伴奏|KTV|铃声|纯音乐|钢琴版|dj|remix|女声版|男声版)/i;
-      const songs = (data?.songs || []).filter((s) => !bad.test(String(s.name || "")));
+      const songs = data?.songs || [];
       $("searchCount").textContent = songs.length ? `共 ${songs.length} 首，点选解析` : "未找到歌曲";
       const box = $("searchResults");
       box.innerHTML = "";
@@ -711,7 +710,8 @@
           row.source = row.source ? row.source + " + " + opt.source : opt.source;
         }
         if (Number(opt.size) > Number(row.size)) row.size = Number(opt.size);
-        if (opt.spec && (!row.spec || /^\[跨域/.test(row.spec))) row.spec = opt.spec;
+        const richer = /FLAC|kHz|\d+kbps|Mbps/i.test(String(opt.spec || "")) && !/FLAC|kHz|\d+kbps|Mbps/i.test(String(row.spec || ""));
+        if (opt.spec && (!row.spec || /^\[跨域|^\[码率未核验|^\[未验真/.test(row.spec) || richer)) row.spec = opt.spec;
         if (Number(opt.kbps) > Number(row.kbps)) row.kbps = Number(opt.kbps);
         byUrl.set(u, row);
         return row;
@@ -724,12 +724,19 @@
         while (probeSlots < 8 && probeQueue.length) {
           const row = probeQueue.shift();
           probeSlots++;
-          const p = (window.AllSources && window.AllSources.inspect)
-            ? window.AllSources.inspect(row.url, "", 0, 0)
-            : Promise.resolve(null);
-          Promise.race([p, new Promise((r) => setTimeout(() => r(null), 7000))])
+          const p = (MusicHub.inspectAudio)
+            ? MusicHub.inspectAudio(row.url, 0, 0)
+            : (window.AllSources && window.AllSources.inspect
+              ? window.AllSources.inspect(row.url, "", 0, 0)
+              : Promise.resolve(null));
+          Promise.race([p, new Promise((r) => setTimeout(() => r(null), 10000))])
             .then((ins) => {
-              if (ins && ins.size > Number(row.size)) {
+              if (ins && ins.ok === false) {
+                row.size = 0;
+                row.spec = ins.spec || "[未验真·非音频响应]";
+                row.kbps = 0;
+                redraw();
+              } else if (ins && ins.size > Number(row.size)) {
                 row.size = ins.size;
                 if (ins.spec) row.spec = ins.spec;
                 if (ins.kbps) row.kbps = ins.kbps;
@@ -751,7 +758,9 @@
           source: info.source || `官方 ${label}`
         });
         redraw();
-        if (row && !row.size) { probeQueue.push(row); pumpProbe(); }
+        if (row && (!row.size || /码率未核验|未验真/.test(String(row.spec || "")))) {
+          probeQueue.push(row); pumpProbe();
+        }
       };
 
       for (const q of QUALITIES) {
@@ -773,11 +782,14 @@
       if (window.AllSources && window.AllSources.merge) {
         Promise.race([
           window.AllSources.merge("qq", { songmid: mid, id: mid }, []),
-          new Promise((r) => setTimeout(() => r([]), 25000))
+          new Promise((r) => setTimeout(() => r([]), 22000))
         ]).then((rows) => {
           (rows || []).forEach((r) => collect(r, r.source || "全接口"));
           redraw();
-        }).catch(() => {});
+        }).catch(() => {})
+          .finally(() => { done++; tick(); });
+      } else {
+        done++; tick();
       }
     }
 

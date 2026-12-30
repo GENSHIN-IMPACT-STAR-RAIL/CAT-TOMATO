@@ -143,7 +143,7 @@
           '<td class="qsrc"></td>' +
           "<td><a class=\"dl\" target=\"_blank\">下载</a><a class=\"op\" target=\"_blank\">打开</a></td>";
         tr.querySelector(".qspec").textContent = row.spec || "规格未知";
-        tr.children[1].textContent = row.size ? MusicHub.formatSize(row.size) : "-";
+        tr.children[2].textContent = row.size ? MusicHub.formatSize(row.size) : "-";
         tr.querySelector(".qsrc").textContent = row.source || "公开通道";
         const dl = tr.querySelector(".dl");
         if (row.master && row.ekey && MusicHub.downloadKuwoMaster) {
@@ -203,9 +203,7 @@
       if (await resolveDirect(kw)) return;
       setStatus("正在搜索「" + kw + "」…");
       try {
-        const bad = /(原唱[\s\u4e00-\u9fa5A-Za-z]|cover|翻唱|伴奏|KTV|铃声|纯音乐|钢琴版|dj|remix|女声版|男声版)/i;
-        const songs = (await MusicHub.extra[platform].search(kw, 15))
-          .filter((s) => !bad.test(String(s.name || "")));
+        const songs = await MusicHub.extra[platform].search(kw, 30);
         if (!songs.length) return setStatus("没有搜到结果，可试试更短的关键词");
         setStatus("共 " + songs.length + " 条结果");
         songs.forEach((s) => {

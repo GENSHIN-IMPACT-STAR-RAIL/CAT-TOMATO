@@ -457,10 +457,7 @@
                 }
                 MusicHub.netease.search(keywords, limit).then(function(data) {
                     $('#search-list').empty();
-                    const bad = /(原唱[\s\u4e00-\u9fa5A-Za-z]|cover|翻唱|伴奏|KTV|铃声|纯音乐|钢琴版|dj|remix|女声版|男声版)/i;
-                    const songs = (data && data.status === 200 && data.data)
-                        ? data.data.filter(function(s) { return !bad.test(String(s.name || '')); })
-                        : [];
+                    const songs = (data && data.status === 200 && data.data) ? data.data : [];
                     if (songs.length) {
                         songs.forEach(function(song) {
                             const item = `<li class="list-group-item d-flex justify-content-between align-items-center">
